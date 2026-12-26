@@ -1,0 +1,101 @@
+# Fork-only workflow: runs one of DataFusion's own test, build or benchmark suites on request, and the release
+# suites when this fork publishes a release. Pushes and pull request branches are covered by rust.yml.
+name: Fork suites
+run-name: "${{ inputs.suite || 'release' }} [${{ inputs.request || github.ref_name }}]"
+
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Suite to run
+        required: true
+        type: choice
+        options:
+          - check-workspace
+          - test-workspace
+          - test-slt
+          - test-doctest
+          - test-fuzz
+          - test-extended
+          - test-hash-collisions
+          - test-sqlite
+          - release-build
+          - bench-tpch
+      request:
+        description: Label shown in the run name
+        required: false
+        type: string
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-suites-${{ github.ref }}-${{ inputs.suite || 'release' }}
+  cancel-in-progress: false
+
+jobs:
+  suite:
+    name: ${{ matrix.suite }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        suite: ${{ fromJSON(github.event_name == 'release' && '["test-workspace","test-slt","release-build","bench-tpch"]' || format('["{0}"]', inputs.suite)) }}
+    env:
+      SUITE: ${{ matrix.suite }}
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          submodules: true
+          fetch-depth: 1
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: Install Rust and protoc
+        run: |
+          rustup toolchain install
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112  # v2.91.5
+        with:
+          tool: cargo-nextest
+      - name: Rust dependency cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          shared-key: fork-${{ matrix.suite }}
+          save-if: ${{ github.ref_name == 'main' }}
+      - name: Run suite
+        run: |
+          mkdir -p suite-results
+          case "$SUITE" in
+            check-workspace)      cargo xtask ci step check workspace ;;
+            test-workspace)       cargo xtask ci step test workspace ;;
+            test-slt)             cargo xtask ci step test slt ;;
+            test-doctest)         cargo xtask ci step test doctest ;;
+            test-fuzz)            cargo xtask ci step test fuzz ;;
+            test-extended)        cargo xtask ci step test extended ;;
+            test-hash-collisions) cargo xtask ci step test hash-collisions ;;
+            test-sqlite)          cargo xtask ci step test sqlite ;;
+            release-build)        cargo build --release --locked -p datafusion-cli
+                                  ls -l target/release/datafusion-cli | tee suite-results/size.txt ;;
+            bench-tpch)           cd benchmarks
+                                  ./bench.sh data tpch
+                                  ./bench.sh run tpch
+                                  cp -r results/. ../suite-results/ ;;
+            *) echo "unknown suite"; exit 2 ;;
+          esac
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: suite-results${{ github.event_name == 'release' && format('-{0}', matrix.suite) || '' }}
+          path: suite-results
+          if-no-files-found: ignore
+          retention-days: 7
